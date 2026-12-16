@@ -337,6 +337,20 @@ class AdvancedOptions:
     Defaults to the `LOGFIRE_PENDING_SPANS` environment variable, or `True`.
     """
 
+    span_queue_size: int | None = None
+    """Maximum number of finished spans queued for export; spans may be dropped when the queue is full.
+
+    Defaults to the `OTEL_BSP_MAX_QUEUE_SIZE` environment variable, or the OpenTelemetry default (2048).
+    """
+
+    max_export_batch_size: int | None = None
+    """Maximum number of spans exported in a single batch.
+
+    Defaults to the `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` environment variable, or the OpenTelemetry default (512).
+    If `span_queue_size` is set smaller than the default batch size and this option is not set,
+    the batch size is capped at `span_queue_size`.
+    """
+
     def generate_base_url(self, token: str, warn_unknown_region: bool = True) -> str:
         """Resolve the base API URL for `token`, honouring an explicitly configured `base_url`.
 
@@ -1288,6 +1302,12 @@ class LogfireConfig(_LogfireConfigData):
 
         emscripten = platform_is_emscripten()
         otlp_forwarding_destinations: list[tuple[str, str]] = []
+        span_queue_size = self.advanced.span_queue_size
+        max_export_batch_size = self.advanced.max_export_batch_size
+        if max_export_batch_size is None and span_queue_size is not None:
+            # Preserve OpenTelemetry's environment parsing and invalid-value fallback before capping.
+            default_max_export_batch_size = BatchSpanProcessor._default_max_export_batch_size()  # pyright: ignore[reportPrivateUsage]
+            max_export_batch_size = min(default_max_export_batch_size, span_queue_size)
 
         with suppress_instrumentation():
             # The Fleet client, where `fleet` is set and it can run: it is called below where the policy acts.
@@ -1502,7 +1522,11 @@ class LogfireConfig(_LogfireConfigData):
                             # BatchSpanProcessor uses threads which fail in Pyodide / Emscripten
                             logfire_processor = SimpleSpanProcessor(span_exporter)
                         else:
-                            logfire_processor = DynamicBatchSpanProcessor(span_exporter)
+                            logfire_processor = DynamicBatchSpanProcessor(
+                                span_exporter,
+                                max_queue_size=span_queue_size,
+                                max_export_batch_size=max_export_batch_size,
+                            )
                         add_span_processor(logfire_processor)
 
                         # TODO should we warn here if we have metrics but we're in emscripten?
@@ -1564,7 +1588,13 @@ class LogfireConfig(_LogfireConfigData):
             otlp_logs_exporter = os.getenv(OTEL_LOGS_EXPORTER, '').lower()
 
             if (otlp_endpoint or otlp_traces_endpoint) and otlp_traces_exporter in ('otlp', ''):
-                add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+                add_span_processor(
+                    BatchSpanProcessor(
+                        OTLPSpanExporter(),
+                        max_queue_size=span_queue_size,
+                        max_export_batch_size=max_export_batch_size,
+                    )
+                )
 
             tracer_provider.add_span_processor(
                 self._build_span_processor(span_processors, processors_with_pending_spans, user_deferred_processors)
@@ -1737,7 +1767,11 @@ class LogfireConfig(_LogfireConfigData):
 
                 background_pending, synchronous_pending = _deferred_and_sync_span_processors(pending_processors)
                 if background_pending:
-                    pending_queue = make_scrubbing_queue(_multi_span_processor(background_pending), self.scrubber)
+                    pending_queue = make_scrubbing_queue(
+                        _multi_span_processor(background_pending),
+                        self.scrubber,
+                        max_queue_size=self.advanced.span_queue_size,
+                    )
                     # The pending route feeds this queue, which scrubs before delivery to background_pending.
                     # Put the pending queue first in the flush and shutdown order.
                     processor_group.add_span_processor(pending_queue)
@@ -1747,7 +1781,9 @@ class LogfireConfig(_LogfireConfigData):
                 # The wrapper uses processor_group for start, flush, and shutdown. The queues have no-op
                 # start hooks, so main runs each configured start hook once. Main goes last so both
                 # queues drain before the shared destinations flush or shut down.
-                background_end_processor = make_scrubbing_queue(_multi_span_processor(background), self.scrubber)
+                background_end_processor = make_scrubbing_queue(
+                    _multi_span_processor(background), self.scrubber, max_queue_size=self.advanced.span_queue_size
+                )
                 processor_group.add_span_processor(background_end_processor)
                 processor_group.add_span_processor(main)
                 # on_end sends the completed record to synchronous and to background_end_processor.

@@ -46,6 +46,7 @@ from opentelemetry.sdk._logs.export import (
     LogRecordExportResult,
     SimpleLogRecordProcessor,
 )
+from opentelemetry.sdk.environment_variables import OTEL_BSP_MAX_EXPORT_BATCH_SIZE
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricExportResult, PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource, ResourceDetector
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, SynchronousMultiSpanProcessor
@@ -2895,6 +2896,74 @@ def test_local_config(exporter: TestExporter, config_kwargs: dict[str, Any]):
             }
         ]
     )
+
+
+def test_advanced_span_queue_options(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(LogfireConfig, '_initialize_credentials_from_token', lambda *args: None)  # type: ignore
+    logfire.configure(
+        send_to_logfire=True,
+        token='foo',
+        console=False,
+        metrics=False,
+        scrubbing=False,
+        advanced=logfire.AdvancedOptions(span_queue_size=7, max_export_batch_size=3),
+    )
+    wait_for_check_token_thread()
+
+    [processor, *_] = get_span_processors()
+    assert isinstance(processor, DynamicBatchSpanProcessor)
+    assert processor.batch_processor._max_queue_size == 7  # pyright: ignore[reportPrivateUsage]
+    assert processor.batch_processor._max_export_batch_size == 3  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    'batch_size_env, queue_size, expected_batch_size',
+    [
+        (None, 7, 7),
+        ('3', 7, 3),
+        ('invalid', 1024, 512),
+        ('invalid', 7, 7),
+    ],
+)
+def test_advanced_span_queue_size_caps_default_export_batch_size(
+    monkeypatch: pytest.MonkeyPatch, batch_size_env: str | None, queue_size: int, expected_batch_size: int
+):
+    if batch_size_env is None:
+        monkeypatch.delenv(OTEL_BSP_MAX_EXPORT_BATCH_SIZE, raising=False)
+    else:
+        monkeypatch.setenv(OTEL_BSP_MAX_EXPORT_BATCH_SIZE, batch_size_env)
+    monkeypatch.setattr(LogfireConfig, '_initialize_credentials_from_token', lambda *args: None)  # type: ignore
+    logfire.configure(
+        send_to_logfire=True,
+        token='foo',
+        console=False,
+        metrics=False,
+        scrubbing=False,
+        advanced=logfire.AdvancedOptions(span_queue_size=queue_size),
+    )
+    wait_for_check_token_thread()
+
+    [processor, *_] = get_span_processors()
+    assert isinstance(processor, DynamicBatchSpanProcessor)
+    assert processor.batch_processor._max_queue_size == queue_size  # pyright: ignore[reportPrivateUsage]
+    assert processor.batch_processor._max_export_batch_size == expected_batch_size  # pyright: ignore[reportPrivateUsage]
+
+
+def test_advanced_span_queue_size_applies_to_scrubbing_queue(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(LogfireConfig, '_initialize_credentials_from_token', lambda *args: None)  # type: ignore
+    logfire.configure(
+        send_to_logfire=True,
+        token='foo',
+        console=False,
+        metrics=False,
+        advanced=logfire.AdvancedOptions(span_queue_size=7, max_export_batch_size=3),
+    )
+    wait_for_check_token_thread()
+
+    root = get_span_processor_root()
+    assert isinstance(root, BackgroundScrubbingSpanProcessor)
+    assert root.background_end_processor._batch_processor._max_queue_size == 7  # pyright: ignore[reportPrivateUsage]
+    assert root.background_end_processor._batch_processor._max_export_batch_size == 1  # pyright: ignore[reportPrivateUsage]
 
 
 def test_distributed_tracing_default(exporter: TestExporter, config_kwargs: dict[str, Any]):
