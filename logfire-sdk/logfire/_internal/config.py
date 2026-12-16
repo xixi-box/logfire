@@ -687,7 +687,7 @@ def configure(
     from .. import DEFAULT_LOGFIRE_INSTANCE, Logfire
 
     if local:
-        config = LogfireConfig()
+        config = LogfireConfig(local=True)
     else:
         config = GLOBAL_CONFIG
     try:
@@ -1088,6 +1088,7 @@ class LogfireConfig(_LogfireConfigData):
         distributed_tracing: bool | None = None,
         advanced: AdvancedOptions | None = None,
         fleet: bool | FleetOptions | None = None,
+        local: bool = False,
     ) -> None:
         """Create a new LogfireConfig.
 
@@ -1135,6 +1136,7 @@ class LogfireConfig(_LogfireConfigData):
         # This ensures that we only call OTEL's global set_tracer_provider once to avoid warnings.
         self._has_set_providers = False
         self._initialized = False
+        self._local = local
         self._lock = RLock()
 
     def configure(
@@ -1695,16 +1697,19 @@ class LogfireConfig(_LogfireConfigData):
             # set up context propagation for ThreadPoolExecutor and ProcessPoolExecutor
             instrument_executors()
 
-            current_textmap = get_global_textmap()
-            while isinstance(current_textmap, (WarnOnExtractTraceContextPropagator, NoExtractTraceContextPropagator)):
-                current_textmap = current_textmap.wrapped
-            if self.distributed_tracing is None:
-                new_textmap = WarnOnExtractTraceContextPropagator(current_textmap)
-            elif self.distributed_tracing:
-                new_textmap = current_textmap
-            else:
-                new_textmap = NoExtractTraceContextPropagator(current_textmap)
-            set_global_textmap(new_textmap)
+            if not self._local:
+                current_textmap = get_global_textmap()
+                while isinstance(
+                    current_textmap, (WarnOnExtractTraceContextPropagator, NoExtractTraceContextPropagator)
+                ):
+                    current_textmap = current_textmap.wrapped
+                if self.distributed_tracing is None:
+                    new_textmap = WarnOnExtractTraceContextPropagator(current_textmap)
+                elif self.distributed_tracing:
+                    new_textmap = current_textmap
+                else:
+                    new_textmap = NoExtractTraceContextPropagator(current_textmap)
+                set_global_textmap(new_textmap)
 
             self._ensure_flush_after_aws_lambda()
 

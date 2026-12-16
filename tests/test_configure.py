@@ -36,7 +36,7 @@ from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.metrics import NoOpMeterProvider, get_meter_provider
-from opentelemetry.propagate import get_global_textmap
+from opentelemetry.propagate import get_global_textmap, set_global_textmap
 from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.sdk._logs import LogRecordProcessor
 from opentelemetry.sdk._logs._internal import SynchronousMultiLogRecordProcessor
@@ -57,6 +57,7 @@ from opentelemetry.sdk.trace.export import (
     SpanExportResult,
 )
 from opentelemetry.trace import get_tracer_provider
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import __version__ as pydantic_version
 from pytest import LogCaptureFixture
 from requests.exceptions import ConnectionError as RequestsConnectionError
@@ -2895,6 +2896,22 @@ def test_local_config(exporter: TestExporter, config_kwargs: dict[str, Any]):
             }
         ]
     )
+
+
+@pytest.mark.parametrize('distributed_tracing', [None, False, True])
+def test_local_config_does_not_change_global_propagator(
+    config_kwargs: dict[str, Any], distributed_tracing: bool | None
+):
+    config_kwargs['distributed_tracing'] = distributed_tracing
+    original_textmap = get_global_textmap()
+    # Use an existing wrapper so distributed_tracing=True would otherwise unwrap it.
+    custom_textmap = WarnOnExtractTraceContextPropagator(CompositePropagator([TraceContextTextMapPropagator()]))
+    set_global_textmap(custom_textmap)
+    try:
+        logfire.configure(**config_kwargs, local=True)
+        assert get_global_textmap() is custom_textmap
+    finally:
+        set_global_textmap(original_textmap)
 
 
 def test_distributed_tracing_default(exporter: TestExporter, config_kwargs: dict[str, Any]):
